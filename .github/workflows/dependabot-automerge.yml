@@ -1,0 +1,104 @@
+name: dependabot automerge
+
+# Merges a Dependabot pull request into main once ci.yml has passed on it, when every update in it is a patch or
+# minor version, all its commits are Dependabot's and it has not changed since it was tested. Everything else, and
+# any pull request with the label "hold", stays open for review.
+#
+# This workflow runs the base branch's copy of itself and never checks out the pull request's code.
+# A merge made with the workflow token does not start push workflows, so it starts publish.yml on main itself, the
+# same :main image a manual merge would produce.
+
+on:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dependabot-automerge-${{ github.event.workflow_run.head_branch }}
+  cancel-in-progress: false
+
+jobs:
+  merge:
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.actor.login == 'dependabot[bot]' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      startsWith(github.event.workflow_run.head_branch, 'dependabot/')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      TESTED_SHA: ${{ github.event.workflow_run.head_sha }}
+    steps:
+      - name: Decide and merge
+        run: |
+          set -euo pipefail
+          leave() {
+            printf '## Left for review\n\n%s\n' "$1" >> "$GITHUB_STEP_SUMMARY"
+            printf 'Not merging: %s\n' "$1"
+            exit 0
+          }
+
+          # The open pull request whose head is the commit ci.yml tested.
+          pr_number=$(gh api "repos/$REPO/commits/$TESTED_SHA/pulls" \
+            --jq "[.[] | select(.state == \"open\" and .head.sha == \"$TESTED_SHA\" and .user.login == \"dependabot[bot]\")][0].number // empty")
+          [ -n "$pr_number" ] || leave "No open Dependabot pull request has $TESTED_SHA as its head."
+
+          pr=$(gh api "repos/$REPO/pulls/$pr_number")
+          [ "$(jq -r .base.ref <<<"$pr")" = main ] || leave "The pull request does not target main."
+          [ "$(jq -r .head.repo.full_name <<<"$pr")" = "$REPO" ] || leave "The pull request comes from another repository."
+          [ "$(jq -r .draft <<<"$pr")" = false ] || leave "The pull request is a draft."
+          jq -e '[.labels[].name] | index("hold") | not' <<<"$pr" > /dev/null || leave "The pull request has the hold label."
+
+          authors=$(gh api "repos/$REPO/pulls/$pr_number/commits?per_page=100" --jq '[.[].author.login // "unknown"] | unique | join(",")')
+          [ "$authors" = "dependabot[bot]" ] || leave "Commits by someone other than Dependabot: $authors."
+
+          gh api "repos/$REPO/commits/$TESTED_SHA" --jq .commit.message > "$RUNNER_TEMP/message.txt"
+          level=$(python3 - "$RUNNER_TEMP/message.txt" <<'PY'
+          import re, sys
+
+          # Prints the largest update in a Dependabot commit message: patch, minor, major or unknown.
+          message = open(sys.argv[1], encoding="utf-8").read()
+          rank = {"patch": 1, "minor": 2, "major": 3}
+          VERSION = re.compile(r"(\d+)(?:\.(\d+))?(?:\.(\d+))?(.*)$")
+          PRERELEASE = re.compile(r"[-.+]?(alpha|beta|rc|pre|preview|dev|canary|next|nightly)", re.I)
+
+          def level(old, new):
+              a, b = VERSION.match(old), VERSION.match(new)
+              # A different suffix (variant or pre-release) or a pre-release on either side is reviewed by hand.
+              if not a or not b or a.group(4) != b.group(4) or PRERELEASE.match(a.group(4)):
+                  return "major"
+              x = [int(n or 0) for n in a.groups()[:3]]
+              y = [int(n or 0) for n in b.groups()[:3]]
+              if y < x or y[0] != x[0] or (x[0] == 0 and y[1] != x[1]):
+                  return "major"  # downgrades, major versions and 0.x minor versions
+              return "minor" if y[1] != x[1] else "patch"
+
+          found = [level(old.rstrip("."), new.rstrip("."))
+                   for old, new in re.findall(r"\bfrom v?(\d[\w.+-]*) to v?(\d[\w.+-]*)", message)]
+          # Same tag, new image digest.
+          found += ["patch" for _ in re.findall(r"\bfrom `[0-9a-f]{7,}` to `[0-9a-f]{7,}`", message)]
+          found += [m for m in re.findall(r"update-type: version-update:semver-(\w+)", message) if m in rank]
+          print(max(found, key=rank.get) if found else "unknown")
+          PY
+          )
+          case "$level" in
+            patch|minor) ;;
+            *) leave "Update level is $level, not patch or minor." ;;
+          esac
+
+          gh api -X PUT "repos/$REPO/pulls/$pr_number/merge" -f merge_method=squash -f sha="$TESTED_SHA" > /dev/null
+          printf '## Merged #%s\n\nAll updates are %s or smaller and ci passed.\n' "$pr_number" "$level" >> "$GITHUB_STEP_SUMMARY"
+
+          # Merges made with the workflow token do not trigger push workflows.
+          gh api -X POST "repos/$REPO/actions/workflows/publish.yml/dispatches" -f ref=main
+          printf '\nStarted publish on main.\n' >> "$GITHUB_STEP_SUMMARY"

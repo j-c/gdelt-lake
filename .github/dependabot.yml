@@ -1,0 +1,71 @@
+version: 2
+
+# Monthly, grouped updates. Patch and minor updates are merged by .github/workflows/dependabot-automerge.yml once
+# ci.yml passes on the pull request; major updates stay open for review. Security updates come as soon as a fix is
+# published and ignore the cooldown.
+updates:
+  - package-ecosystem: "gomod"
+    directory: "/"
+    schedule:
+      interval: "monthly"
+      time: "06:00"
+      timezone: "Etc/UTC"
+    cooldown:
+      default-days: 3
+    commit-message:
+      prefix: "deps"
+    groups:
+      go-minor-patch:
+        applies-to: version-updates
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+      go-security:
+        applies-to: security-updates
+        patterns:
+          - "*"
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "monthly"
+      time: "06:15"
+      timezone: "Etc/UTC"
+    cooldown:
+      default-days: 3
+    commit-message:
+      prefix: "ci"
+    groups:
+      actions-minor-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+
+  # Base images in the Dockerfile (tags pinned by digest).
+  - package-ecosystem: "docker"
+    directory: "/"
+    schedule:
+      interval: "monthly"
+      time: "06:30"
+      timezone: "Etc/UTC"
+    cooldown:
+      default-days: 3
+    commit-message:
+      prefix: "build"
+    groups:
+      images:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+    ignore:
+      # A new Go release goes together with the go directive in go.mod; upgrade both by hand.
+      - dependency-name: "golang"
+        update-types:
+          - "version-update:semver-major"
+          - "version-update:semver-minor"
