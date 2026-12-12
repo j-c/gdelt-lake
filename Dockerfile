@@ -21,7 +21,7 @@ FROM build AS test
 RUN CGO_ENABLED=1 go build -trimpath -o /out/lake-accept ./cmd/lake-accept
 ENTRYPOINT ["/out/lake-accept"]
 
-FROM gcr.io/distroless/cc-debian13:nonroot@sha256:3ee00291cf386ec52a552e6a858d555debd74776eb4bfa53fa3df2cd6677515e AS runtime
+FROM gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd AS runtime
 COPY --from=build /out/gdelt-lake /usr/local/bin/gdelt-lake
 COPY --from=build /out/licenses /usr/share/licenses/gdelt-lake
 # Mount points owned by the non-root user, so empty named volumes take that ownership.
